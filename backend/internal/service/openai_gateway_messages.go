@@ -1039,6 +1039,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalWithImages(
 						acc.ProcessEvent(&event)
 						recordPrior(&event)
 						if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
+							reported := usage.Reported || event.Usage != nil || (event.Response != nil && event.Response.Usage != nil)
 							if event.Usage != nil {
 								usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
 								if response.Usage == nil {
@@ -1048,6 +1049,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalWithImages(
 							if response.Usage != nil {
 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 							}
+							usage.Reported = reported
 							outputSlots.fillTerminalOutput(event.Type, response)
 							return response, usage, acc, prior, event.Type, []byte(payload), imageCounter, nil
 						}
@@ -1092,6 +1094,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalWithImages(
 			recordPrior(&event)
 
 			if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
+				reported := usage.Reported || event.Usage != nil || (event.Response != nil && event.Response.Usage != nil)
 				if event.Usage != nil {
 					usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
 					if response.Usage == nil {
@@ -1101,6 +1104,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalWithImages(
 				if response.Usage != nil {
 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 				}
+				usage.Reported = reported
 				outputSlots.fillTerminalOutput(event.Type, response)
 				return response, usage, acc, prior, event.Type, []byte(payload), imageCounter, nil
 			}
@@ -1173,6 +1177,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// resultWithUsage builds the final result snapshot.
 	resultWithUsage := func() *OpenAIForwardResult {
 		out := &OpenAIForwardResult{
+			UpstreamTerminalEvent:         terminalEventType,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			ResponseID:                    responseID,
@@ -1253,6 +1258,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(eventType) || isBareErrorEvent
 		if isTerminalEvent {
 			terminalEventType = eventType
+			reported := usage.Reported || event.Usage != nil || (event.Response != nil && event.Response.Usage != nil)
 			if event.Usage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
 			}
@@ -1264,6 +1270,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 				}
 			}
+			usage.Reported = reported
 			if eventType == "response.incomplete" || IsOpenAIRefusalStreamEvent(eventType, []byte(payload)) {
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), resp.Header.Get("x-request-id"))
 			}
@@ -1312,8 +1319,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 				}
 				s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
-				errStatus, errType := http.StatusBadGateway, "api_error"
-				var errMsg string
+				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+				errStatus, errType, errMsg := openAIStreamFailureStatus(payloadBytes, message), "api_error", message
 				// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 				// 使按错误码配置的透传规则可命中。
 				if status, et, em, matched := applyOpenAIStreamFailedErrorPassthroughRule(
@@ -1333,11 +1340,15 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				} else {
 					errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				}
+				MarkOpsStreamFailure(c, errType, openAIStreamErrorCode(payloadBytes), errMsg, errStatus)
+				errorPayload, _ := json.Marshal(gin.H{"type": "error", "error": gin.H{
+					"type": errType, "message": errMsg, "code": openAIStreamErrorCode(payloadBytes), "status_code": errStatus,
+				}})
 				if !clientDisconnected {
-					if !clientOutputStarted && held.Len() == 0 {
-						writeAnthropicError(c, errStatus, errType, errMsg)
+					if !clientOutputStarted && held.Len() == 0 && !(c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+						c.Data(errStatus, "application/json", errorPayload)
 						clientOutputStarted = true
-					} else if emit(buildAnthropicStreamErrorSSE(errType, errMsg), true) == nil {
+					} else if emit("event: error\ndata: "+string(errorPayload)+"\n\n", true) == nil {
 						c.Writer.Flush()
 					}
 				}
@@ -1666,6 +1677,7 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
 		return OpenAIUsage{}
 	}
 	result := OpenAIUsage{
+		Reported:                 true,
 		InputTokens:              usage.InputTokens,
 		OutputTokens:             usage.OutputTokens,
 		CacheCreationInputTokens: usage.CacheCreationInputTokens,
